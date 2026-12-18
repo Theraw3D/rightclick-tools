@@ -40,7 +40,7 @@ Works with **GNOME Files (Nautilus)**, **Nemo (Cinnamon)**, **Dolphin (KDE)** an
 ### Option 1: Installer (any distro, any supported file manager)
 
 ```bash
-wget https://github.com/AbubkerDawood/rightclick-tools/releases/latest/download/rightclick-tools.tar.gz
+wget https://github.com/Theraw3D/rightclick-tools/releases/latest/download/rightclick-tools.tar.gz
 tar -xzf rightclick-tools.tar.gz && cd rightclick-tools
 ./install.sh
 nautilus -q   # restart Files (Nemo: nemo -q · Thunar: thunar -q · Dolphin: reopen it)
@@ -50,7 +50,7 @@ It installs for your user only, so no `sudo` is needed. It also tells you which 
 
 ### Option 2: `.deb` package (Ubuntu, Debian, Linux Mint, Pop!_OS, Zorin…)
 
-Download `rightclick-tools_*.deb` from the [latest release](https://github.com/AbubkerDawood/rightclick-tools/releases/latest), then:
+Download `rightclick-tools_*.deb` from the [latest release](https://github.com/Theraw3D/rightclick-tools/releases/latest), then:
 
 ```bash
 sudo apt install ./rightclick-tools_*.deb

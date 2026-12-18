@@ -38,7 +38,7 @@ cp "$ROOT/README.md" "$ROOT/CHANGELOG.md" "$PKG/usr/share/doc/rightclick-tools/"
 cat > "$PKG/usr/share/doc/rightclick-tools/copyright" <<EOF
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: rightclick-tools
-Source: https://github.com/AbubkerDawood/rightclick-tools
+Source: https://github.com/Theraw3D/rightclick-tools
 
 Files: *
 Copyright: 2026 Theraw3D
@@ -54,11 +54,11 @@ Version: $VERSION
 Section: utils
 Priority: optional
 Architecture: all
-Maintainer: Theraw3D <https://github.com/AbubkerDawood>
+Maintainer: Theraw3D <https://github.com/Theraw3D>
 Installed-Size: $SIZE
 Depends: python3
 Recommends: python3-nautilus, ffmpeg, librsvg2-bin, img2pdf, python3-pil, zenity | kdialog, libnotify-bin
-Homepage: https://github.com/AbubkerDawood/rightclick-tools
+Homepage: https://github.com/Theraw3D/rightclick-tools
 Description: Useful right-click menu actions for Linux file managers
  Adds Send to, Send to app, Convert to (video, audio, images, SVG to ICO),
  Create PDF from images, and Hide/Unhide to the right-click menu of
