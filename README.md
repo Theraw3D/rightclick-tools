@@ -1,12 +1,11 @@
 # Right-Click Tools for Linux
 
+![Right-Click Tools](docs/screenshots/banner.png)
+
 **Useful right-click menu actions for your Linux file manager.** Send files anywhere, open them in any app, convert videos, audio and images, turn SVGs into icons, make PDFs from images, and hide files. Everything happens in the right-click menu, so you never need a terminal.
 
 Works with **GNOME Files (Nautilus)**, **Nemo (Cinnamon)**, **Dolphin (KDE)** and **Thunar (Xfce)**.
 
-<!-- Add a screenshot of the menu here, e.g.:
-![Right-click menu](docs/screenshot.png)
--->
 
 ## Features
 
@@ -23,6 +22,18 @@ Works with **GNOME Files (Nautilus)**, **Nemo (Cinnamon)**, **Dolphin (KDE)** an
 - **Long conversions** show a progress bar with a Cancel button.
 - **Nothing is overwritten.** New files are saved next to the original, e.g. `video.mp4` → `video (small).mp4`.
 - **Only matching options show.** The menu lists the formats that fit your selection, so you won't see "MP3" on a picture.
+
+## Screenshots
+
+| Convert videos | SVG → ICO |
+|---|---|
+| ![Convert to menu on a video](docs/screenshots/convert-video.png) | ![Convert an SVG to a multi-size ICO icon](docs/screenshots/svg-to-ico.png) |
+| **Send to** | **Send to app** |
+| ![Send to menu](docs/screenshots/send-to.png) | ![Send to app menu](docs/screenshots/send-to-app.png) |
+| **Images → one PDF** | |
+| ![Create PDF from 6 images](docs/screenshots/images-to-pdf.png) | |
+
+<sub>Screens show GNOME Files with the dark theme.</sub>
 
 ## Install
 
