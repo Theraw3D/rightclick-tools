@@ -1,0 +1,350 @@
+#!/usr/bin/env python3
+"""Convert files from the right-click menu.
+
+  rcm-convert FORMAT FILE...
+  FORMAT: mp4 small webm gif mp3 wav jpg png webp ico
+
+Video/audio use ffmpeg (with a progress window). Images use Pillow or ImageMagick.
+SVG is rendered with rsvg-convert, Inkscape or ImageMagick. ICO files contain
+16, 24, 32, 48, 64, 128 and 256 px sizes, each rendered sharply from the SVG.
+"""
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+VIDEO = {"mp4", "mkv", "webm", "avi", "mov", "wmv", "flv", "m4v", "mpg", "mpeg", "3gp", "ts", "mts", "m2ts", "ogv"}
+AUDIO = {"mp3", "wav", "flac", "ogg", "oga", "opus", "m4a", "aac", "wma", "aiff", "aif", "amr"}
+IMAGE = {"jpg", "jpeg", "png", "webp", "bmp", "gif", "tif", "tiff", "heic", "heif", "avif", "ico"}
+SVG = {"svg", "svgz"}
+
+# format: (accepted input kinds, output extension, suffix added to the name)
+FORMATS = {
+    "mp4":   ({"video", "gif"}, "mp4", ""),
+    "small": ({"video"}, "mp4", " (small)"),
+    "webm":  ({"video", "gif"}, "webm", ""),
+    "gif":   ({"video"}, "gif", ""),
+    "mp3":   ({"video", "audio"}, "mp3", ""),
+    "wav":   ({"video", "audio"}, "wav", ""),
+    "jpg":   ({"image", "gif", "svg"}, "jpg", ""),
+    "png":   ({"image", "gif", "svg"}, "png", ""),
+    "webp":  ({"image", "gif", "svg"}, "webp", ""),
+    "ico":   ({"image", "gif", "svg"}, "ico", ""),
+}
+ICO_SIZES = [16, 24, 32, 48, 64, 128, 256]
+KIND_NAMES = {"video": "videos", "audio": "audio files", "image": "images", "gif": "GIFs", "svg": "SVGs"}
+
+
+def have(cmd):
+    return shutil.which(cmd) is not None
+
+
+def notify(title, msg, icon="dialog-information"):
+    if have("notify-send"):
+        subprocess.run(["notify-send", "-a", "Right-Click Tools", "-i", icon, title, msg])
+    else:
+        print(f"{title}: {msg}")
+
+
+def error(msg):
+    if have("zenity"):
+        subprocess.run(["zenity", "--error", "--title=Convert", f"--text={msg}", "--width=400"])
+    elif have("kdialog"):
+        subprocess.run(["kdialog", "--title", "Convert", "--error", msg])
+    print("Error:", msg, file=sys.stderr)
+
+
+def kind(path):
+    ext = os.path.splitext(path)[1][1:].lower()
+    if ext == "gif":
+        return "gif"
+    for k, s in (("video", VIDEO), ("audio", AUDIO), ("image", IMAGE), ("svg", SVG)):
+        if ext in s:
+            return k
+    return None
+
+
+def unique(path):
+    if not os.path.exists(path):
+        return path
+    base, ext = os.path.splitext(path)
+    n = 1
+    while os.path.exists(f"{base} ({n}){ext}"):
+        n += 1
+    return f"{base} ({n}){ext}"
+
+
+def out_path(src, fmt):
+    _, ext, suffix = FORMATS[fmt]
+    base = os.path.splitext(os.path.abspath(src))[0]
+    return unique(f"{base}{suffix}.{ext}")
+
+
+# ---------------- progress window ----------------
+class Progress:
+    def __init__(self, title):
+        self.p = None
+        if have("zenity"):
+            self.p = subprocess.Popen(["zenity", "--progress", f"--title={title}", "--text=Starting…",
+                                       "--percentage=0", "--auto-close", "--width=440"],
+                                      stdin=subprocess.PIPE, text=True)
+
+    def cancelled(self):
+        return self.p is not None and self.p.poll() is not None
+
+    def update(self, pct, text=None):
+        if not self.p or self.cancelled():
+            return
+        try:
+            if text:
+                self.p.stdin.write(f"# {text}\n")
+            self.p.stdin.write(f"{min(int(pct), 99)}\n")
+            self.p.stdin.flush()
+        except (BrokenPipeError, OSError):
+            pass
+
+    def close(self):
+        if self.p and not self.cancelled():
+            try:
+                self.p.stdin.write("100\n"); self.p.stdin.close()
+            except (BrokenPipeError, OSError):
+                pass
+            self.p.wait()
+
+
+# ---------------- ffmpeg ----------------
+def duration(src):
+    if not have("ffprobe"):
+        return 0
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                        "-of", "default=nw=1:nk=1", src], capture_output=True, text=True)
+    try:
+        return float(r.stdout.strip())
+    except ValueError:
+        return 0
+
+
+def ffmpeg_args(fmt, src_kind):
+    even = "scale=trunc(iw/2)*2:trunc(ih/2)*2"
+    if fmt == "mp4":
+        a = ["-vf", even, "-c:v", "libx264", "-preset", "medium", "-crf", "22", "-pix_fmt", "yuv420p",
+             "-movflags", "+faststart"]
+        return a + (["-an"] if src_kind == "gif" else ["-c:a", "aac", "-b:a", "160k"])
+    if fmt == "small":
+        return ["-vf", "scale='trunc(min(1280,iw)/2)*2':-2", "-c:v", "libx264", "-preset", "medium",
+                "-crf", "28", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart"]
+    if fmt == "webm":
+        a = ["-c:v", "libvpx-vp9", "-crf", "33", "-b:v", "0", "-deadline", "good", "-cpu-used", "4", "-row-mt", "1"]
+        return a + (["-an"] if src_kind == "gif" else ["-c:a", "libopus", "-b:a", "128k"])
+    if fmt == "gif":
+        return ["-an", "-vf", "fps=12,scale='min(640,iw)':-1:flags=lanczos,split[a][b];[a]palettegen[p];[b][p]paletteuse",
+                "-loop", "0"]
+    if fmt == "mp3":
+        return ["-vn", "-c:a", "libmp3lame", "-q:a", "2"]
+    if fmt == "wav":
+        return ["-vn", "-c:a", "pcm_s16le"]
+    raise ValueError(fmt)
+
+
+def run_ffmpeg(jobs, fmt):
+    if not have("ffmpeg"):
+        error("Video and audio conversion needs ffmpeg.\n\nInstall it with:\nsudo apt install ffmpeg")
+        return [], [s for s, _ in jobs]
+    prog = Progress("Converting")
+    done, failed = [], []
+    for i, (src, k) in enumerate(jobs):
+        dst = out_path(src, fmt)
+        total = duration(src)
+        name = os.path.basename(src)
+        prog.update(100 * i / len(jobs), f"{i + 1}/{len(jobs)}  {name}")
+        cmd = ["ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-i", src,
+               *ffmpeg_args(fmt, k), "-progress", "pipe:1", "-nostats", dst]
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        cancelled = False
+        for line in p.stdout:
+            if prog.cancelled():
+                p.kill(); cancelled = True; break
+            if line.startswith("out_time_us=") or line.startswith("out_time_ms="):
+                try:
+                    t = int(line.split("=")[1]) / 1e6
+                except ValueError:
+                    continue
+                if total > 0:
+                    prog.update(100 * (i + min(t / total, 1)) / len(jobs))
+        p.wait()
+        if cancelled:
+            if os.path.exists(dst):
+                os.remove(dst)
+            notify("Conversion cancelled", f"{len(done)} file(s) finished before cancelling.", "dialog-warning")
+            return done, failed
+        if p.returncode == 0 and os.path.exists(dst) and os.path.getsize(dst) > 0:
+            done.append(dst)
+        else:
+            if os.path.exists(dst):
+                os.remove(dst)
+            failed.append(name)
+            sys.stderr.write(p.stderr.read())
+    prog.close()
+    return done, failed
+
+
+# ---------------- images ----------------
+def render_svg(src, size, dst_png):
+    """Render SVG so its longest side is `size` px, transparent background."""
+    if have("rsvg-convert"):
+        r = subprocess.run(["rsvg-convert", "--keep-aspect-ratio", "-w", str(size), "-h", str(size),
+                            "-b", "none", "-o", dst_png, src], capture_output=True)
+        if r.returncode == 0:
+            return True
+    if have("inkscape"):
+        r = subprocess.run(["inkscape", src, "--export-type=png", f"--export-filename={dst_png}",
+                            f"--export-width={size}"], capture_output=True)
+        if r.returncode == 0 and os.path.exists(dst_png):
+            return True
+    for im in ("magick", "convert"):
+        if have(im):
+            r = subprocess.run([im, "-background", "none", "-density", "384", src,
+                                "-resize", f"{size}x{size}", dst_png], capture_output=True)
+            if r.returncode == 0:
+                return True
+    return False
+
+
+def open_image(src, tmp, size=1024):
+    from PIL import Image, ImageOps
+    if kind(src) == "svg":
+        png = os.path.join(tmp, f"r{size}.png")
+        if not render_svg(src, size, png):
+            raise RuntimeError("svg")
+        return Image.open(png)
+    try:
+        import pillow_heif
+        pillow_heif.register_heif_opener()
+    except Exception:
+        pass
+    im = Image.open(src)
+    im.seek(0)
+    return ImageOps.exif_transpose(im)
+
+
+def square(im, size):
+    from PIL import Image
+    im = im.convert("RGBA")
+    im.thumbnail((size, size), Image.LANCZOS)
+    canvas = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    canvas.paste(im, ((size - im.width) // 2, (size - im.height) // 2), im)
+    return canvas
+
+
+def convert_image(src, fmt, dst):
+    try:
+        from PIL import Image  # noqa: F401
+        has_pil = True
+    except ImportError:
+        has_pil = False
+
+    with tempfile.TemporaryDirectory() as tmp:
+        if has_pil:
+            from PIL import Image
+            if fmt == "ico":
+                if kind(src) == "svg":   # render every size from the vector for crisp small icons
+                    frames = []
+                    for s in ICO_SIZES:
+                        png = os.path.join(tmp, f"i{s}.png")
+                        if not render_svg(src, s, png):
+                            raise RuntimeError("svg")
+                        frames.append(square(Image.open(png), s))
+                else:
+                    big = open_image(src, tmp)
+                    frames = [square(big, s) for s in ICO_SIZES]
+                frames = frames[::-1]  # largest first
+                frames[0].save(dst, format="ICO", sizes=[(f.width, f.height) for f in frames],
+                               append_images=frames[1:])
+                return
+            im = open_image(src, tmp)
+            if fmt == "jpg":
+                if im.mode in ("RGBA", "LA", "P"):
+                    im = im.convert("RGBA")
+                    bg = Image.new("RGB", im.size, "white")
+                    bg.paste(im, mask=im.split()[-1])
+                    im = bg
+                im.convert("RGB").save(dst, "JPEG", quality=92, optimize=True)
+            elif fmt == "png":
+                im.save(dst, "PNG")
+            elif fmt == "webp":
+                im.save(dst, "WEBP", quality=90)
+            return
+
+        # No Pillow: ImageMagick
+        im_cmd = "magick" if have("magick") else ("convert" if have("convert") else None)
+        if not im_cmd:
+            raise RuntimeError("tools")
+        first = src + "[0]"
+        if fmt == "ico":
+            args = [im_cmd, "-background", "none", "-density", "384", first,
+                    "-define", "icon:auto-resize=" + ",".join(map(str, ICO_SIZES[::-1])), dst]
+        elif fmt == "jpg":
+            args = [im_cmd, "-density", "300", first, "-background", "white", "-flatten", "-quality", "92", dst]
+        else:
+            args = [im_cmd, "-background", "none", "-density", "300", first, dst]
+        if subprocess.run(args, capture_output=True).returncode != 0:
+            raise RuntimeError("convert")
+
+
+def run_images(jobs, fmt):
+    done, failed = [], []
+    for src, _ in jobs:
+        dst = out_path(src, fmt)
+        try:
+            convert_image(src, fmt, dst)
+            done.append(dst)
+        except RuntimeError as e:
+            if os.path.exists(dst):
+                os.remove(dst)
+            if str(e) == "svg":
+                error("To convert SVG files, install librsvg:\nsudo apt install librsvg2-bin")
+                return done, failed + [os.path.basename(s) for s, _ in jobs[len(done):]]
+            if str(e) == "tools":
+                error("Image conversion needs Pillow or ImageMagick:\nsudo apt install python3-pil")
+                return done, [os.path.basename(s) for s, _ in jobs]
+            failed.append(os.path.basename(src))
+        except Exception as e:  # unreadable image etc.
+            if os.path.exists(dst):
+                os.remove(dst)
+            print(e, file=sys.stderr)
+            failed.append(os.path.basename(src))
+    return done, failed
+
+
+def main(argv):
+    if len(argv) < 2 or argv[0] not in FORMATS:
+        print(__doc__)
+        return 1
+    fmt, files = argv[0], [f for f in argv[1:] if os.path.isfile(f)]
+    accepted, ext, _ = FORMATS[fmt]
+    jobs = [(f, kind(f)) for f in files if kind(f) in accepted]
+    skipped = len(files) - len(jobs)
+    if not jobs:
+        want = ", ".join(sorted({KIND_NAMES[k] for k in accepted}))
+        error(f"Nothing to convert to {ext.upper()}.\nThis option works with: {want}.")
+        return 1
+
+    media = fmt in ("mp4", "small", "webm", "gif", "mp3", "wav")
+    done, failed = (run_ffmpeg if media else run_images)(jobs, fmt)
+
+    if done:
+        msg = os.path.basename(done[0]) if len(done) == 1 else f"{len(done)} files converted to {ext.upper()}"
+        if failed:
+            msg += f"\nFailed: {', '.join(failed)}"
+        if skipped:
+            msg += f"\nSkipped {skipped} file(s) of another type"
+        notify("Conversion finished", msg, "emblem-ok-symbolic" if not failed else "dialog-warning")
+    elif failed:
+        error("Conversion failed for: " + ", ".join(failed))
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

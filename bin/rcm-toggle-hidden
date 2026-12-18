@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""Hide or unhide files/folders.
+
+Hiding adds the name to the folder's `.hidden` file, so the real name never
+changes (GNOME Files, Nemo, Caja, Dolphin and Thunar all respect `.hidden`).
+Unhiding removes it from `.hidden`, and also removes a leading dot if the item
+was hidden the classic way (".name").
+
+Usage: rcm-toggle-hidden [--hide|--unhide|--toggle] PATH...
+Toggle (default): if every selected item is hidden, unhide them; else hide them.
+"""
+import os
+import shutil
+import subprocess
+import sys
+
+
+def notify(title, msg, icon="dialog-information"):
+    if shutil.which("notify-send"):
+        subprocess.run(["notify-send", "-a", "Right-Click Tools", "-i", icon, title, msg])
+    else:
+        print(f"{title}: {msg}")
+
+
+def read_hidden(folder):
+    try:
+        with open(os.path.join(folder, ".hidden"), encoding="utf-8") as fh:
+            return [line.rstrip("\n") for line in fh if line.strip()]
+    except FileNotFoundError:
+        return []
+
+
+def write_hidden(folder, names):
+    path = os.path.join(folder, ".hidden")
+    if names:
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(names) + "\n")
+    elif os.path.exists(path):
+        os.remove(path)
+    try:
+        os.utime(folder)  # nudge file managers to refresh the folder
+    except OSError:
+        pass
+
+
+def split(p):
+    p = os.path.abspath(p.rstrip("/")) if p != "/" else p
+    return os.path.dirname(p), os.path.basename(p)
+
+
+def is_hidden(p):
+    folder, name = split(p)
+    return name.startswith(".") or name in read_hidden(folder)
+
+
+def main(argv):
+    mode = "toggle"
+    if argv and argv[0] in ("--hide", "--unhide", "--toggle"):
+        mode = argv.pop(0)[2:]
+    paths = [p for p in argv if os.path.lexists(p)]
+    if not paths:
+        notify("Hide / Unhide", "Nothing selected.", "dialog-error")
+        return 1
+    if mode == "toggle":
+        mode = "unhide" if all(is_hidden(p) for p in paths) else "hide"
+
+    done, problems = 0, []
+    by_folder = {}
+    for p in paths:
+        folder, name = split(p)
+        by_folder.setdefault(folder, []).append(name)
+
+    for folder, names in by_folder.items():
+        entries = read_hidden(folder)
+        for name in names:
+            if mode == "hide":
+                if not name.startswith(".") and name not in entries:
+                    entries.append(name)
+                done += 1
+            else:
+                if name in entries:
+                    entries = [e for e in entries if e != name]
+                if name.startswith(".") and len(name) > 1:
+                    new = os.path.join(folder, name[1:])
+                    if os.path.lexists(new):
+                        problems.append(f"'{name[1:]}' already exists")
+                        continue
+                    try:
+                        os.rename(os.path.join(folder, name), new)
+                    except OSError as e:
+                        problems.append(f"{name}: {e.strerror}")
+                        continue
+                done += 1
+        try:
+            write_hidden(folder, entries)
+        except OSError as e:
+            problems.append(f"{folder}: {e.strerror}")
+
+    verb = "Hidden" if mode == "hide" else "Unhidden"
+    msg = f"{verb} {done} item(s)."
+    if mode == "hide":
+        msg += " Press Ctrl+H to show hidden items."
+    if problems:
+        notify("Hide / Unhide", msg + "\nSkipped: " + "; ".join(problems), "dialog-warning")
+    else:
+        notify("Hide / Unhide", msg, "view-hidden")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

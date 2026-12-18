@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# Send to: copy selected files/folders to a destination, zip them, email or Bluetooth.
+# Usage: rcm-send-to {desktop|documents|home|folder|zip|email|bluetooth} FILE...
+set -u
+HERE="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+. "$HERE/rcm-common.sh"
+
+target="${1:-}"; shift || true
+if [ $# -eq 0 ]; then rcm_error "Nothing selected."; exit 1; fi
+
+copy_to() {
+    local dest="$1"; shift
+    mkdir -p -- "$dest" || { rcm_error "Cannot create $dest"; return 1; }
+    local f out n=0 failed=0
+    for f in "$@"; do
+        f="${f%/}"
+        [ -e "$f" ] || continue
+        out="$(rcm_unique "$dest/$(basename -- "$f")")"
+        if cp -a -- "$f" "$out"; then n=$((n + 1)); else failed=$((failed + 1)); fi
+    done
+    if [ $failed -gt 0 ]; then
+        rcm_error "Copied $n item(s); $failed failed (check permissions or disk space)."
+    else
+        rcm_notify "Sent to $(basename -- "$dest")" "$n item(s) copied to $dest" document-send
+    fi
+}
+
+make_zip() {
+    local first="${1%/}" parent name zipname
+    parent="$(dirname -- "$first")"
+    if [ $# -eq 1 ]; then
+        name="$(basename -- "$first")"
+        [ -d "$first" ] || { [[ "$name" == *.* && "$name" != .* ]] && name="${name%.*}"; }
+    else
+        name="Archive"
+    fi
+    zipname="$(rcm_unique "$parent/$name.zip")"
+    if python3 - "$zipname" "$@" <<'PY'
+import os, sys, zipfile
+out, items = sys.argv[1], [p.rstrip('/') for p in sys.argv[2:]]
+with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as z:
+    for item in items:
+        base = os.path.dirname(os.path.abspath(item))
+        if os.path.isdir(item):
+            for root, dirs, files in os.walk(item):
+                rel = os.path.relpath(root, base)
+                if not files and not dirs:
+                    z.writestr(rel + '/', '')
+                for fn in files:
+                    full = os.path.join(root, fn)
+                    z.write(full, os.path.relpath(full, base))
+        elif os.path.exists(item):
+            z.write(item, os.path.basename(item))
+PY
+    then
+        rcm_notify "Compressed" "Created $(basename -- "$zipname")" package-x-generic
+    else
+        rm -f -- "$zipname"; rcm_error "Could not create the zip file."
+    fi
+}
+
+case "$target" in
+    desktop)   copy_to "$(rcm_xdg_dir DESKTOP "$HOME/Desktop")" "$@" ;;
+    documents) copy_to "$(rcm_xdg_dir DOCUMENTS "$HOME/Documents")" "$@" ;;
+    home)      copy_to "$HOME" "$@" ;;
+    folder)
+        dest="$(rcm_pick_folder)" || exit 1
+        [ -n "$dest" ] && copy_to "$dest" "$@" ;;
+    zip)       make_zip "$@" ;;
+    email)
+        args=(); for f in "$@"; do [ -f "$f" ] && args+=(--attach "$f"); done
+        if [ ${#args[@]} -eq 0 ]; then rcm_error "Email can only attach files, not folders. Try 'Compressed (zip)' first."; exit 1; fi
+        xdg-email "${args[@]}" || rcm_error "No email app found (xdg-email failed)." ;;
+    bluetooth)
+        if command -v bluetooth-sendto >/dev/null 2>&1; then bluetooth-sendto "$@"
+        elif command -v bluedevil-sendfile >/dev/null 2>&1; then for f in "$@"; do bluedevil-sendfile -f "$f"; done
+        elif command -v blueman-sendto >/dev/null 2>&1; then blueman-sendto "$@"
+        else rcm_error "No Bluetooth sender found. Install gnome-bluetooth, bluedevil or blueman."; fi ;;
+    *) rcm_error "Unknown destination: $target"; exit 1 ;;
+esac

@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# Create one PDF from the selected images (natural order: 1, 2, 10 ...).
+# Tries img2pdf (lossless) -> ImageMagick -> Python Pillow.
+set -u
+HERE="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+. "$HERE/rcm-common.sh"
+
+imgs=()
+for f in "$@"; do
+    [ -f "$f" ] || continue
+    case "${f,,}" in
+        *.jpg|*.jpeg|*.png|*.webp|*.bmp|*.gif|*.tif|*.tiff|*.jp2|*.heic|*.heif|*.avif) imgs+=("$f") ;;
+    esac
+done
+if [ ${#imgs[@]} -eq 0 ]; then rcm_error "Select one or more image files."; exit 1; fi
+
+mapfile -d '' imgs < <(printf '%s\0' "${imgs[@]}" | sort -zV)
+
+outdir="$(cd "$(dirname -- "${imgs[0]}")" && pwd)"
+if [ ${#imgs[@]} -eq 1 ]; then
+    b="$(basename -- "${imgs[0]}")"; name="${b%.*}"
+else
+    name="$(basename -- "$outdir")"; [ "$outdir" = "/" ] && name="Images"
+fi
+out="$(rcm_unique "$outdir/$name.pdf")"
+if [ ! -w "$outdir" ]; then
+    out="$(rcm_unique "$(rcm_xdg_dir DOCUMENTS "$HOME/Documents")/$name.pdf")"
+fi
+
+ok=1
+if command -v img2pdf >/dev/null 2>&1 && img2pdf --auto-orient -o "$out" -- "${imgs[@]}" 2>/dev/null; then ok=0
+elif command -v magick >/dev/null 2>&1 && magick "${imgs[@]}" -auto-orient "$out" 2>/dev/null; then ok=0
+elif command -v convert >/dev/null 2>&1 && convert "${imgs[@]}" -auto-orient "$out" 2>/dev/null; then ok=0
+elif python3 - "$out" "${imgs[@]}" <<'PY'
+import sys
+from PIL import Image, ImageOps
+try:
+    import pillow_heif; pillow_heif.register_heif_opener()
+except Exception:
+    pass
+out, paths = sys.argv[1], sys.argv[2:]
+pages = []
+for p in paths:
+    im = ImageOps.exif_transpose(Image.open(p))
+    if im.mode in ('RGBA', 'LA', 'P'):
+        im = im.convert('RGBA'); bg = Image.new('RGB', im.size, 'white')
+        bg.paste(im, mask=im.split()[-1]); im = bg
+    elif im.mode != 'RGB':
+        im = im.convert('RGB')
+    pages.append(im)
+pages[0].save(out, 'PDF', save_all=True, append_images=pages[1:], resolution=150)
+PY
+then ok=0
+fi
+
+if [ $ok -eq 0 ] && [ -s "$out" ]; then
+    rcm_notify "PDF created" "$(basename -- "$out") — ${#imgs[@]} page(s)" application-pdf
+else
+    rm -f -- "$out"
+    rcm_error "Could not create the PDF. Install one of: img2pdf, imagemagick, or python3-pil."
+    exit 1
+fi

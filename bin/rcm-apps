@@ -1,0 +1,275 @@
+#!/usr/bin/env python3
+"""Send to app — open selected files in a chosen application.
+
+  rcm-apps open DESKTOP_FILE FILE...   open files with that app
+  rcm-apps manage                      pick which apps appear in the menu
+  rcm-apps seed                        add common installed apps (first install)
+  rcm-apps sync                        rebuild menu entries from the list
+  rcm-apps list                        print the current list
+"""
+import configparser
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+
+HOME = os.path.expanduser("~")
+DATA = os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local/share")
+CONF = os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config")
+LIST = os.path.join(CONF, "rightclick-tools", "apps.list")
+BIN = os.path.dirname(os.path.realpath(__file__))
+PREFIX = os.path.dirname(BIN)
+SCRIPTS = os.path.join(DATA, "nautilus", "scripts")
+
+COMMON = ["gimp", "inkscape", "krita", "vlc", "handbrake", "ghb", "shotcut", "kdenlive",
+          "audacity", "libreoffice-writer", "libreoffice-calc", "formatfactory", "format factory",
+          "shutter", "darktable", "blender", "code", "gedit", "org.gnome.texteditor", "kate"]
+
+
+def notify(title, msg, icon="dialog-information"):
+    if shutil.which("notify-send"):
+        subprocess.run(["notify-send", "-a", "Right-Click Tools", "-i", icon, title, msg])
+    else:
+        print(f"{title}: {msg}")
+
+
+def error(msg):
+    if shutil.which("zenity"):
+        subprocess.run(["zenity", "--error", "--title=Right-Click Tools", f"--text={msg}", "--width=380"])
+    elif shutil.which("kdialog"):
+        subprocess.run(["kdialog", "--title", "Right-Click Tools", "--error", msg])
+    print("Error:", msg, file=sys.stderr)
+
+
+# ---------- desktop files ----------
+def app_dirs():
+    dirs = [DATA] + (os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share").split(":")
+    dirs += [os.path.join(DATA, "flatpak/exports/share"), "/var/lib/flatpak/exports/share"]
+    out = [os.path.join(d, "applications") for d in dirs if d]
+    out.append("/var/lib/snapd/desktop/applications")
+    return out
+
+
+def read_entry(path):
+    cp = configparser.ConfigParser(interpolation=None, strict=False)
+    cp.optionxform = str
+    try:
+        cp.read(path, encoding="utf-8")
+        e = cp["Desktop Entry"]
+    except Exception:
+        return None
+    if e.get("Type") != "Application" or not e.get("Exec"):
+        return None
+    if e.get("NoDisplay", "").lower() == "true" or e.get("Hidden", "").lower() == "true":
+        return None
+    return e
+
+
+def installed_apps():
+    seen, apps = set(), []
+    for d in app_dirs():
+        if not os.path.isdir(d):
+            continue
+        for root, _, files in os.walk(d):
+            for fn in files:
+                if not fn.endswith(".desktop"):
+                    continue
+                full = os.path.join(root, fn)
+                did = os.path.relpath(full, d).replace("/", "-")
+                if did in seen:
+                    continue
+                seen.add(did)
+                e = read_entry(full)
+                if e:
+                    apps.append((e.get("Name", fn[:-8]), full, did))
+    apps.sort(key=lambda a: a[0].lower())
+    return apps
+
+
+def load_list():
+    try:
+        with open(LIST, encoding="utf-8") as fh:
+            rows = [line.rstrip("\n").split("\t") for line in fh if "\t" in line]
+        return [(n, p) for n, p in rows if os.path.exists(p)]
+    except FileNotFoundError:
+        return []
+
+
+def save_list(rows):
+    os.makedirs(os.path.dirname(LIST), exist_ok=True)
+    with open(LIST, "w", encoding="utf-8") as fh:
+        for name, path in rows:
+            fh.write(f"{name}\t{path}\n")
+
+
+# ---------- launching ----------
+def to_wine(paths, env=None):
+    if not shutil.which("winepath"):
+        return paths
+    out = []
+    for p in paths:
+        r = subprocess.run(["winepath", "-w", p], capture_output=True, text=True, env=env)
+        out.append(r.stdout.strip() or p)
+    return out
+
+
+def open_with(desktop, files):
+    e = read_entry(desktop)
+    if e is None:
+        cp = configparser.ConfigParser(interpolation=None, strict=False)
+        cp.read(desktop, encoding="utf-8")
+        e = cp["Desktop Entry"] if cp.has_section("Desktop Entry") else None
+    if e is None or not e.get("Exec"):
+        error(f"Can't read the app's launcher:\n{desktop}")
+        return 1
+    files = [os.path.abspath(f) for f in files]
+    from urllib.parse import quote
+    uris = ["file://" + quote(f) for f in files]
+    raw = e["Exec"]
+    # Desktop-file string escapes first (\\s \\n \\t \\r \\\\), then shell-style quoting
+    esc = {"s": " ", "n": "\n", "t": "\t", "r": "\r", "\\": "\\"}
+    buf, i = [], 0
+    while i < len(raw):
+        if raw[i] == "\\" and i + 1 < len(raw) and raw[i + 1] in esc:
+            buf.append(esc[raw[i + 1]]); i += 2
+        else:
+            buf.append(raw[i]); i += 1
+    raw = "".join(buf)
+    try:
+        tokens = shlex.split(raw.replace("%%", "\x00"))
+    except ValueError:
+        tokens = raw.split()
+    tokens = [t.replace("\x00", "%") for t in tokens]
+    is_wine = any("wine" in os.path.basename(t).lower() for t in tokens[:3])
+
+    has_codes = any(t in ("%f", "%F", "%u", "%U") for t in tokens)
+    single = any(t in ("%f", "%u") for t in tokens)
+    runs = [[f] for f in range(len(files))] if single else [list(range(len(files)))]
+    cwd = e.get("Path") or os.path.dirname(files[0]) if files else None
+
+    for idx in runs:
+        fs = [files[i] for i in idx]
+        us = [uris[i] for i in idx]
+        cmd = []
+        for t in tokens:
+            if t in ("%f", "%F"):
+                cmd += fs
+            elif t in ("%u", "%U"):
+                cmd += us
+            elif t == "%i":
+                if e.get("Icon"):
+                    cmd += ["--icon", e["Icon"]]
+            elif t == "%c":
+                cmd.append(e.get("Name", ""))
+            elif t == "%k":
+                cmd.append(desktop)
+            elif t in ("%d", "%D", "%n", "%N", "%v", "%m"):
+                continue
+            else:
+                cmd.append(t)
+        if not has_codes:
+            wenv = dict(os.environ)
+            for t in tokens[:3]:
+                if t.startswith("WINEPREFIX="):
+                    wenv["WINEPREFIX"] = t.split("=", 1)[1]
+            cmd += to_wine(fs, wenv) if is_wine else fs
+        try:
+            subprocess.Popen(cmd, cwd=cwd if cwd and os.path.isdir(cwd) else None, start_new_session=True,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError as ex:
+            error(f"Could not start {e.get('Name', 'the app')}: {ex.strerror}")
+            return 1
+    return 0
+
+
+# ---------- menus ----------
+def safe(name):
+    return name.replace("/", "∕").strip() or "App"
+
+
+def sync():
+    rows = load_list()
+    # Nautilus Scripts mode (only if our Scripts entries are installed)
+    if os.path.isdir(os.path.join(SCRIPTS, "Send to")):
+        d = os.path.join(SCRIPTS, "Send to app")
+        shutil.rmtree(d, ignore_errors=True)
+        os.makedirs(d)
+        entries = [("＋ Add or remove apps…", f'exec "{BIN}/rcm-apps" manage\n')]
+        entries += [(safe(n), f'exec "{BIN}/rcm-apps" open "{p}" "$@"\n') for n, p in rows]
+        for name, body in entries:
+            path = os.path.join(d, name)
+            with open(path, "w") as fh:
+                fh.write("#!/bin/sh\n" + body)
+            os.chmod(path, 0o755)
+    # Other file managers
+    gen = os.path.join(PREFIX, "integrations", "generate.py")
+    if os.path.exists(gen):
+        subprocess.run([sys.executable, gen, "apps", BIN, LIST], check=False)
+
+
+def seed():
+    if os.path.exists(LIST):
+        return
+    rows = []
+    for name, path, did in installed_apps():
+        key = (did + " " + name).lower()
+        if any(c in key for c in COMMON):
+            rows.append((name, path))
+    save_list(rows[:12])
+
+
+def manage():
+    apps = installed_apps()
+    current = {p for _, p in load_list()}
+    chosen = None
+    if shutil.which("zenity"):
+        args = ["zenity", "--list", "--checklist", "--title=Send to app",
+                "--text=Tick the apps you want in the “Send to app” menu:",
+                "--column=Show", "--column=App", "--column=path", "--hide-column=3",
+                "--print-column=3", "--separator=\n", "--width=460", "--height=560"]
+        for name, path, _ in apps:
+            args += ["TRUE" if path in current else "FALSE", name, path]
+        r = subprocess.run(args, capture_output=True, text=True)
+        if r.returncode != 0:
+            return 0
+        chosen = [l for l in r.stdout.splitlines() if l]
+    elif shutil.which("kdialog"):
+        args = ["kdialog", "--title", "Send to app", "--separate-output",
+                "--checklist", "Tick the apps you want in the “Send to app” menu:"]
+        for name, path, _ in apps:
+            args += [path, name, "on" if path in current else "off"]
+        r = subprocess.run(args, capture_output=True, text=True)
+        if r.returncode != 0:
+            return 0
+        chosen = [l for l in r.stdout.splitlines() if l]
+    else:
+        error("Install 'zenity' (or 'kdialog' on KDE) to choose apps.")
+        return 1
+    names = {p: n for n, p, _ in apps}
+    save_list([(names.get(p, os.path.basename(p)), p) for p in chosen])
+    sync()
+    notify("Send to app", f"Menu updated: {len(chosen)} app(s). Reopen the right-click menu.", "preferences-desktop")
+    return 0
+
+
+def main(a):
+    cmd = a[0] if a else "manage"
+    if cmd == "open" and len(a) >= 3:
+        return open_with(a[1], a[2:])
+    if cmd == "manage":
+        return manage()
+    if cmd == "seed":
+        seed(); return 0
+    if cmd == "sync":
+        sync(); return 0
+    if cmd == "list":
+        for n, p in load_list():
+            print(f"{n}\t{p}")
+        return 0
+    print(__doc__)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
